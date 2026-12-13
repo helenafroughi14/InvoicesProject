@@ -1,6 +1,9 @@
-﻿using Azure.Storage.Blobs;
+﻿using Azure;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using Azure.AI.DocumentIntelligence;
 
 namespace InvoicesProject.Controllers
 {
@@ -11,15 +14,15 @@ namespace InvoicesProject.Controllers
 
         private readonly IConfiguration _config;
         private readonly ILogger<InvoicesController> _logger;
-        
-        public InvoicesController(IConfiguration config,ILogger<InvoicesController> logger)  
-        { 
+
+        public InvoicesController(IConfiguration config, ILogger<InvoicesController> logger)
+        {
             _config = config;
             _logger = logger;
         }
 
         [HttpPost]
-        public async Task<IActionResult> Upload(IFormFile? file)
+        public async Task<IActionResult> Upload(IFormFile? file, CancellationToken ct)
         {
             //validate the file
 
@@ -36,8 +39,8 @@ namespace InvoicesProject.Controllers
             using var stream = file.OpenReadStream();
             byte[] buffer = new byte[4];
 
-            
-            var read = await stream.ReadAsync(buffer, 0, buffer.Length);
+
+            var read = await stream.ReadAsync(buffer, 0, buffer.Length, ct);
             if (read < 4) return BadRequest("Only PDF are allowed.");
 
             bool isPdf =
@@ -51,60 +54,206 @@ namespace InvoicesProject.Controllers
                 return BadRequest("Only PDF are allowed.");
             }
 
+            var name = Path.GetFileName(file.FileName);
+            if (name.Length > 260) { return BadRequest("File name too long."); }
 
             //upload to blob storage
+
             var storageConnString = _config["Storage:ConnectionString"];
             var containerName = _config["Storage:ContainerName"];
+
             var sqlConnString = _config.GetConnectionString("Sql");
 
-            var container = new BlobContainerClient(storageConnString,containerName);
-            await container.CreateIfNotExistsAsync();
 
+            var container = new BlobContainerClient(storageConnString, containerName);
             var id = Guid.NewGuid();
-
             var blobName = $"{id}.pdf";
-            var blob = container.GetBlobClient(blobName);
 
+            BlobClient blob = container.GetBlobClient(blobName);
             stream.Position = 0;
-            await blob.UploadAsync(stream);
+
+
+            try
+            {
+                await container.CreateIfNotExistsAsync(cancellationToken: ct);
+                await blob.UploadAsync(stream, new BlobUploadOptions
+                {
+                    HttpHeaders = new BlobHttpHeaders { ContentType = "application/pdf" }
+                }, ct);
+            }
+
+            catch (RequestFailedException ex)
+            {
+                _logger.LogError(ex, "Blob storage operation failed for:{blobName}. Status: {Status}, ErrorCode:{ErrorCode}", blobName, ex.Status, ex.ErrorCode);
+                return StatusCode(502, "Could not store the file. Please try again.");
+            }
+
 
             //insert row in sql
-            try {            
-            await using var conn = new SqlConnection(sqlConnString);
-            await conn.OpenAsync();
+            try
+            {
+                await using var conn = new SqlConnection(sqlConnString);
+                await conn.OpenAsync(ct);
 
-            await using var cmd = new SqlCommand(
-                " INSERT INTO Invoices (Id, FileName, BlobName, Status, UploadedAt )" +
-                " VALUES (@id, @fn, @bn, 'Uploaded', SYSUTCDATETIME()) ", conn);
+                await using var cmd = new SqlCommand(
+                    " INSERT INTO Invoices (Id, FileName, BlobName, Status, UploadedAt )" +
+                    " VALUES (@id, @fn, @bn, 'Uploaded', SYSUTCDATETIME()) ", conn);
 
-            cmd.Parameters.AddWithValue("@id", id);
-            cmd.Parameters.AddWithValue("@fn", file.FileName);
-            cmd.Parameters.AddWithValue("@bn", blobName);
+                cmd.Parameters.AddWithValue("@id", id);
+                cmd.Parameters.AddWithValue("@fn", name);
+                cmd.Parameters.AddWithValue("@bn", blobName);
 
-            await cmd.ExecuteNonQueryAsync();
+                await cmd.ExecuteNonQueryAsync(ct);
             }
 
             catch (Exception ex)
             {
                 _logger.LogError(ex, "SQL insert failed for blob {BlobName}", blobName);
-                
+
                 try
                 {
-                    await blob.DeleteIfExistsAsync();
+                    await blob.DeleteIfExistsAsync(cancellationToken: ct);
                 }
 
-                catch (Exception cleanupEx) 
+                catch (Exception cleanupEx)
                 {
                     _logger.LogError(cleanupEx, "Cleanup failed, orphaned blob {blobName}", blobName);
-                    
-                
+
+
                 }
-                
-                return StatusCode(500,"Could not save invoice. Please try again.");
+
+                return StatusCode(500, "Could not save invoice. Please try again.");
             }
 
             // return a response
-            return Created($"/invoices/{id}", new {id, blobName, status = "Uploaded"});
+            return CreatedAtRoute("GetInvoice", new { id }, new { id, blobName, status = "Uploaded" });
         }
+
+        [HttpGet("{id:guid}", Name ="GetInvoice")]
+        public async Task<IActionResult> GetById(Guid id,CancellationToken ct) 
+        {
+            //open an sql connection
+            await using var conn = new SqlConnection(_config.GetConnectionString("Sql"));
+            await conn.OpenAsync(cancellationToken:ct);
+
+            //select the row where id is @id
+            await using var cmd = new SqlCommand(
+                "SELECT Id, FileName, BlobName, Status, UploadedAt  FROM Invoices WHERE Id = @id", conn
+                );
+            cmd.Parameters.AddWithValue("@id", id);
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: ct);
+
+            //no row found? then return not found.
+            if (!await reader.ReadAsync())
+            {
+                return NotFound();
+            }
+
+            //row found? return ok and its fields.
+
+            return Ok(new
+            {
+                id = reader.GetGuid(0),
+                fileName = reader.GetString(1),
+                blobName = reader.GetString(2),
+                status = reader.GetString(3),
+                uploadedAt = reader.GetDateTime(4)
+            });
+        }
+
+        [HttpPost("{id:guid}/analyze", Name ="Analyze")]
+        public async Task<IActionResult> Analyze(Guid id,CancellationToken ct)
+        {
+
+            //SQL Connection 
+            await using var conn = new SqlConnection(_config.GetConnectionString("Sql"));
+            await conn.OpenAsync(ct);
+
+            //Search and get the Blob file from the id
+            await using var lookup = new SqlCommand(
+                "SELECT BlobName FROM Invoices WHERE Id = @id", conn
+                );
+
+            lookup.Parameters.AddWithValue("@id", id);
+
+            var blobName = (string?)await lookup.ExecuteScalarAsync(ct);
+            if (blobName is null) return NotFound();
+
+            // Donwload and Analyze: 
+
+            AnalyzeResult? result = null;
+
+            try
+            {
+                //Download from azure
+                var container = new BlobContainerClient(
+                    _config["Storage:ConnectionString"],
+                    _config["Storage:ContainerName"]
+                    );
+
+                var downloaded = await container.GetBlobClient(blobName)
+                    .DownloadContentAsync(ct);
+
+                //Document Intelligence client
+                var client = new DocumentIntelligenceClient(
+                    new Uri(_config["DocumentIntelligence:Endpoint"]),
+                    new AzureKeyCredential(_config["DocumentIntelligence:Key"])
+                    );
+
+                var operation = await client.AnalyzeDocumentAsync(WaitUntil.Completed, modelId: "prebuilt-invoice", downloaded.Value.Content, ct);
+                // .Value gives the actual results of the operation
+                result = operation.Value;
+            }
+
+            catch (RequestFailedException ex)
+            {
+                _logger.LogError(ex, "Analyze failed for {BlobName}. Status: {Status}, ErrorCode: {ErrorCode}",blobName, ex.Status, ex.ErrorCode);
+            }
+
+            //read fields
+            var doc = result?.Documents.FirstOrDefault();
+
+            DocumentField? Field(string name)=> 
+                doc is not null && doc.Fields.TryGetValue(name, out var f) ? f : null;
+
+            var invNumber = Field("InvoiceId")?.ValueString;
+            var amount = Field("AmountDue")?.ValueCurrency.Amount;
+            var currencyCode = Field("AmountDue")?.ValueCurrency.CurrencyCode;
+            var vendorName = Field("VendorName")?.ValueString;
+
+
+            //Decide status before updating SQL table
+
+            string status;
+            if (result is null)
+                status = "Failed";
+            else if (invNumber is null || amount is null || vendorName is null)
+                status = "NeedsReview";
+            else 
+                status = "Processed";
+
+            //SQL Update table with new fields + updated status
+
+            await using var update = new SqlCommand(
+                @"Update Invoices SET InvoiceNumber = @inv, Amount = @amount, CurrencyCode =@cn, VendorName = @vn, Status = @st WHERE Id = @id ", conn);
+
+            update.Parameters.AddWithValue("@inv", (object?)invNumber ?? DBNull.Value);
+            update.Parameters.AddWithValue("@amount", (object?)(decimal?)amount ?? DBNull.Value);
+            update.Parameters.AddWithValue("@cn", (object?)currencyCode ?? DBNull.Value);
+            update.Parameters.AddWithValue("@vn", (object?)vendorName ?? DBNull.Value);
+            update.Parameters.AddWithValue("@st", status);
+            update.Parameters.AddWithValue("@id", id);
+
+            await update.ExecuteNonQueryAsync(ct);
+
+            if (status == "Failed")
+            {
+                return StatusCode(502, "Could not analyze document. Please try again.");
+            }
+
+            return Ok(new { id, status, invNumber, amount, currencyCode, vendorName });
+        }
+
     }
 }
