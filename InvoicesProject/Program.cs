@@ -1,4 +1,8 @@
 
+using Azure;
+using Azure.AI.DocumentIntelligence;
+using Azure.Storage.Blobs;
+
 namespace InvoicesProject
 {
     public class Program
@@ -13,6 +17,15 @@ namespace InvoicesProject
             // Learn more about configuring Swagger/OpenAPI at https://aka.ms/aspnetcore/swashbuckle
             builder.Services.AddEndpointsApiExplorer();
             builder.Services.AddSwaggerGen();
+
+            builder.Services.AddSingleton(new BlobServiceClient(builder.Configuration["Storage:ConnectionString"] 
+                ?? throw new InvalidOperationException("Storage:ConnectionString is missing")));
+
+            builder.Services.AddSingleton(new DocumentIntelligenceClient(new Uri(builder.Configuration["DocumentIntelligence:Endpoint"] 
+                ?? throw new InvalidOperationException("DocumentIntelligence: Endpoint is missing")), 
+                new AzureKeyCredential(builder.Configuration["DocumentIntelligence:Key"] 
+                ?? throw new InvalidOperationException("DocumentIntelligence: Key is missing"))
+                ));
 
             var app = builder.Build();
 
