@@ -15,6 +15,11 @@ namespace InvoicesProject.Controllers
         private readonly IConfiguration _config;
         private readonly ILogger<InvoicesController> _logger;
 
+        private const string StatusUploaded = "Uploaded";
+        private const string StatusProcessed = "Processed";
+        private const string StatusNeedsReview = "NeedsReview";
+        private const string StatusFailed = "Failed";
+
         public InvoicesController(IConfiguration config, ILogger<InvoicesController> logger)
         {
             _config = config;
@@ -97,11 +102,14 @@ namespace InvoicesProject.Controllers
 
                 await using var cmd = new SqlCommand(
                     " INSERT INTO Invoices (Id, FileName, BlobName, Status, UploadedAt )" +
-                    " VALUES (@id, @fn, @bn, 'Uploaded', SYSUTCDATETIME()) ", conn);
+                    " VALUES (@id, @fn, @bn, @st, SYSUTCDATETIME()) ", conn);
 
                 cmd.Parameters.AddWithValue("@id", id);
                 cmd.Parameters.AddWithValue("@fn", name);
                 cmd.Parameters.AddWithValue("@bn", blobName);
+                cmd.Parameters.AddWithValue("@st", StatusUploaded);
+
+
 
                 await cmd.ExecuteNonQueryAsync(ct);
             }
@@ -126,7 +134,7 @@ namespace InvoicesProject.Controllers
             }
 
             // return a response
-            return CreatedAtRoute("GetInvoice", new { id }, new { id, blobName, status = "Uploaded" });
+            return CreatedAtRoute("GetInvoice", new { id }, new { id, blobName, status = StatusUploaded });
         }
 
         [HttpGet("{id:guid}", Name ="GetInvoice")]
@@ -145,7 +153,7 @@ namespace InvoicesProject.Controllers
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: ct);
 
             //no row found? then return not found.
-            if (!await reader.ReadAsync())
+            if (!await reader.ReadAsync(ct))
             {
                 return NotFound();
             }
@@ -166,19 +174,33 @@ namespace InvoicesProject.Controllers
         public async Task<IActionResult> Analyze(Guid id,CancellationToken ct)
         {
 
-            //SQL Connection 
+             //SQL Connection 
             await using var conn = new SqlConnection(_config.GetConnectionString("Sql"));
             await conn.OpenAsync(ct);
 
             //Search and get the Blob file from the id
             await using var lookup = new SqlCommand(
-                "SELECT BlobName FROM Invoices WHERE Id = @id", conn
+                "SELECT BlobName, Status FROM Invoices WHERE Id = @id", conn
                 );
 
             lookup.Parameters.AddWithValue("@id", id);
 
-            var blobName = (string?)await lookup.ExecuteScalarAsync(ct);
-            if (blobName is null) return NotFound();
+            string blobName;
+
+            await using (var reader = await lookup.ExecuteReaderAsync(ct))
+            {
+                if (!await reader.ReadAsync(ct))
+                {
+                    return NotFound();
+                }
+                blobName = reader.GetString(0);
+                var status = reader.GetString(1);
+
+                if (status != StatusUploaded) //Only allowing analyzing a row whose status is Uploaded, so calling endpoint twice doesnt redo the work.
+                {
+                    return Conflict($"Invoice is already {status}.");
+                }
+            }
 
             // Donwload and Analyze: 
 
@@ -218,20 +240,20 @@ namespace InvoicesProject.Controllers
                 doc is not null && doc.Fields.TryGetValue(name, out var f) ? f : null;
 
             var invNumber = Field("InvoiceId")?.ValueString;
-            var amount = Field("AmountDue")?.ValueCurrency.Amount;
-            var currencyCode = Field("AmountDue")?.ValueCurrency.CurrencyCode;
+            var amount = Field("InvoiceTotal")?.ValueCurrency?.Amount;
+            var currencyCode = Field("InvoiceTotal")?.ValueCurrency?.CurrencyCode;
             var vendorName = Field("VendorName")?.ValueString;
 
 
             //Decide status before updating SQL table
 
-            string status;
+            string currentStatus;
             if (result is null)
-                status = "Failed";
+                currentStatus = StatusFailed;
             else if (invNumber is null || amount is null || vendorName is null)
-                status = "NeedsReview";
-            else 
-                status = "Processed";
+                currentStatus = StatusNeedsReview;
+            else
+                currentStatus = StatusProcessed;
 
             //SQL Update table with new fields + updated status
 
@@ -242,17 +264,17 @@ namespace InvoicesProject.Controllers
             update.Parameters.AddWithValue("@amount", (object?)(decimal?)amount ?? DBNull.Value);
             update.Parameters.AddWithValue("@cn", (object?)currencyCode ?? DBNull.Value);
             update.Parameters.AddWithValue("@vn", (object?)vendorName ?? DBNull.Value);
-            update.Parameters.AddWithValue("@st", status);
+            update.Parameters.AddWithValue("@st", currentStatus);
             update.Parameters.AddWithValue("@id", id);
 
             await update.ExecuteNonQueryAsync(ct);
 
-            if (status == "Failed")
+            if (currentStatus == StatusFailed)
             {
                 return StatusCode(502, "Could not analyze document. Please try again.");
             }
 
-            return Ok(new { id, status, invNumber, amount, currencyCode, vendorName });
+            return Ok(new { id, currentStatus, invNumber, amount, currencyCode, vendorName });
         }
 
     }
