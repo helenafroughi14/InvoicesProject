@@ -12,6 +12,8 @@ namespace InvoicesProject.Controllers
     public class InvoicesController : ControllerBase
     {
 
+        private readonly BlobServiceClient _blobService;
+        private readonly DocumentIntelligenceClient _docIntelligence;
         private readonly IConfiguration _config;
         private readonly ILogger<InvoicesController> _logger;
 
@@ -20,8 +22,10 @@ namespace InvoicesProject.Controllers
         private const string StatusNeedsReview = "NeedsReview";
         private const string StatusFailed = "Failed";
 
-        public InvoicesController(IConfiguration config, ILogger<InvoicesController> logger)
+        public InvoicesController(BlobServiceClient blobService, DocumentIntelligenceClient docIntelligence ,IConfiguration config, ILogger<InvoicesController> logger)
         {
+            _blobService = blobService;
+            _docIntelligence = docIntelligence;
             _config = config;
             _logger = logger;
         }
@@ -64,13 +68,10 @@ namespace InvoicesProject.Controllers
 
             //upload to blob storage
 
-            var storageConnString = _config["Storage:ConnectionString"];
-            var containerName = _config["Storage:ContainerName"];
-
             var sqlConnString = _config.GetConnectionString("Sql");
 
 
-            var container = new BlobContainerClient(storageConnString, containerName);
+            var container = _blobService.GetBlobContainerClient(_config["Storage:ContainerName"]);
             var id = Guid.NewGuid();
             var blobName = $"{id}.pdf";
 
@@ -209,21 +210,12 @@ namespace InvoicesProject.Controllers
             try
             {
                 //Download from azure
-                var container = new BlobContainerClient(
-                    _config["Storage:ConnectionString"],
-                    _config["Storage:ContainerName"]
-                    );
+                var container = _blobService.GetBlobContainerClient(_config["Storage:ContainerName"]);
 
                 var downloaded = await container.GetBlobClient(blobName)
                     .DownloadContentAsync(ct);
 
-                //Document Intelligence client
-                var client = new DocumentIntelligenceClient(
-                    new Uri(_config["DocumentIntelligence:Endpoint"]),
-                    new AzureKeyCredential(_config["DocumentIntelligence:Key"])
-                    );
-
-                var operation = await client.AnalyzeDocumentAsync(WaitUntil.Completed, modelId: "prebuilt-invoice", downloaded.Value.Content, ct);
+                var operation = await _docIntelligence.AnalyzeDocumentAsync(WaitUntil.Completed, modelId: "prebuilt-invoice", downloaded.Value.Content, ct);
                 // .Value gives the actual results of the operation
                 result = operation.Value;
             }
