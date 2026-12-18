@@ -27,6 +27,9 @@ namespace InvoicesProject
                 ?? throw new InvalidOperationException("DocumentIntelligence: Key is missing"))
                 ));
 
+            builder.Services.AddSingleton(new SqlSettings(builder.Configuration.GetConnectionString("Sql") 
+                ?? throw new InvalidOperationException("Connection String: SQL is missing")));
+
             var app = builder.Build();
 
             // Configure the HTTP request pipeline.

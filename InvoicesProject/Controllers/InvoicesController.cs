@@ -14,6 +14,7 @@ namespace InvoicesProject.Controllers
 
         private readonly BlobServiceClient _blobService;
         private readonly DocumentIntelligenceClient _docIntelligence;
+        private readonly SqlSettings _sql;
         private readonly IConfiguration _config;
         private readonly ILogger<InvoicesController> _logger;
 
@@ -22,10 +23,11 @@ namespace InvoicesProject.Controllers
         private const string StatusNeedsReview = "NeedsReview";
         private const string StatusFailed = "Failed";
 
-        public InvoicesController(BlobServiceClient blobService, DocumentIntelligenceClient docIntelligence ,IConfiguration config, ILogger<InvoicesController> logger)
+        public InvoicesController(BlobServiceClient blobService, DocumentIntelligenceClient docIntelligence , SqlSettings sql,IConfiguration config, ILogger<InvoicesController> logger)
         {
             _blobService = blobService;
             _docIntelligence = docIntelligence;
+            _sql = sql;
             _config = config;
             _logger = logger;
         }
@@ -68,9 +70,6 @@ namespace InvoicesProject.Controllers
 
             //upload to blob storage
 
-            var sqlConnString = _config.GetConnectionString("Sql");
-
-
             var container = _blobService.GetBlobContainerClient(_config["Storage:ContainerName"]);
             var id = Guid.NewGuid();
             var blobName = $"{id}.pdf";
@@ -94,11 +93,10 @@ namespace InvoicesProject.Controllers
                 return StatusCode(502, "Could not store the file. Please try again.");
             }
 
-
             //insert row in sql
             try
             {
-                await using var conn = new SqlConnection(sqlConnString);
+                await using var conn = new SqlConnection(_sql.ConnectionString);
                 await conn.OpenAsync(ct);
 
                 await using var cmd = new SqlCommand(
@@ -109,8 +107,6 @@ namespace InvoicesProject.Controllers
                 cmd.Parameters.AddWithValue("@fn", name);
                 cmd.Parameters.AddWithValue("@bn", blobName);
                 cmd.Parameters.AddWithValue("@st", StatusUploaded);
-
-
 
                 await cmd.ExecuteNonQueryAsync(ct);
             }
@@ -142,7 +138,7 @@ namespace InvoicesProject.Controllers
         public async Task<IActionResult> GetById(Guid id,CancellationToken ct) 
         {
             //open an sql connection
-            await using var conn = new SqlConnection(_config.GetConnectionString("Sql"));
+            await using var conn = new SqlConnection(_sql.ConnectionString);
             await conn.OpenAsync(cancellationToken:ct);
 
             //select the row where id is @id
@@ -175,8 +171,8 @@ namespace InvoicesProject.Controllers
         public async Task<IActionResult> Analyze(Guid id,CancellationToken ct)
         {
 
-             //SQL Connection 
-            await using var conn = new SqlConnection(_config.GetConnectionString("Sql"));
+            //SQL Connection 
+            await using var conn = new SqlConnection(_sql.ConnectionString);
             await conn.OpenAsync(ct);
 
             //Search and get the Blob file from the id
